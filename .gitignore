@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+# local env files: only the *.example files are committed
+part2/.env
+part2/.env.bonus
+# experiment artefacts (never commit these)
+part1/secrets/*.tar
+part1/secrets/leaky-layers/
+part1/secrets/safe-layers/
+*.tar
