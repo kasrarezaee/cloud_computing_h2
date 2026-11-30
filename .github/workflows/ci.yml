@@ -1,0 +1,222 @@
+# Main pipeline: lint, test, build, push (ghcr.io), pages, tag.
+#
+# Design decisions (also explained in the report):
+#   * lint / test / build run on EVERY branch push and on every pull request: broken code is
+#     found on the experimental branch, before it reaches the default branch. They need nobody
+#     and run in parallel (fast feedback).
+#   * push / pages / tag change the outside world (registry, public website, git tags), so they
+#     run ONLY for a push to the default branch, never for PRs or other branches.
+#     That keeps ":latest", the public site and the version tags in sync with the default branch.
+#   * push and pages both wait for lint+test+build (a gate) but not for each other, so they run in parallel.
+#   * tag waits for push AND pages: a commit is tagged only after it was really released.
+name: ci
+
+on:
+  push:
+    branches: ["**"]        # branches only ...
+    tags-ignore: ["**"]     # ... and explicitly NOT tags: pushing the tag created by the tag job
+                            # can therefore never start this workflow again (no loop, even with a PAT)
+  pull_request:
+
+permissions:
+  contents: read
+
+# One run per ref; a newer push to a feature branch cancels the older run. The default branch is
+# never cancelled, so a release that already started is not cut in half.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+env:
+  IMAGE_NAME: lab-queue
+
+jobs:
+  # ----------------------------------------------------------------------- lint
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: hadolint (part2/Dockerfile)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: part2/Dockerfile
+          # no rule is disabled; if you ever add `ignore: DL3008`, write the reason on the next line
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: ruff (part2/app)
+        working-directory: part2
+        run: |
+          python -m pip install "ruff==0.8.6"
+          ruff check app
+
+  # ----------------------------------------------------------------------- test
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: run the tests (same commands as part2/README.md)
+        working-directory: part2
+        run: |
+          python -m pip install -r requirements-dev.txt
+          pytest
+
+  # ---------------------------------------------------------------------- build
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The release version is derived ONLY from the commit (UTC commit time + short SHA), so it
+      # is the same in every job and in every re-run of the same commit, and sorts by time.
+      - name: compute version
+        id: version
+        run: |
+          SHORT="$(git rev-parse --short=7 HEAD)"
+          STAMP="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y.%m.%d-%H%M%S HEAD)"
+          echo "version=v${STAMP}-${SHORT}" >> "$GITHUB_OUTPUT"
+
+      - name: build image (no push)
+        run: docker build -t "${IMAGE_NAME}:ci" part2
+
+      - name: smoke test the image
+        run: |
+          docker run -d --name smoke -p 8000:8000 "${IMAGE_NAME}:ci"
+          for i in $(seq 1 20); do curl -fsS http://localhost:8000/health && break || sleep 1; done
+          test "$(curl -fsS http://localhost:8000/health)" = "ok"
+          test "$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{"name":"Ali"}' http://localhost:8000/join)" = "1"
+          test "$(curl -fsS -X POST http://localhost:8000/next)" = "Ali"
+          docker rm -f smoke
+
+      # The push job runs on another machine. Hand it THIS image (not a rebuild) so that the image
+      # that was built and smoke-tested is byte-for-byte the one that is published.
+      - name: save image for the push job
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        run: docker save "${IMAGE_NAME}:ci" -o "${RUNNER_TEMP}/image.tar"
+
+      - name: upload image artifact
+        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+
+  # ----------------------------------------------------------------------- push
+  push:
+    name: push
+    needs: [lint, test, build]
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+          path: ${{ runner.temp }}
+
+      - name: load the image built by the build job
+        run: docker load -i "${RUNNER_TEMP}/image.tar"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: tag and push (version tag + latest = the same image)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          REPO="ghcr.io/${OWNER,,}/${IMAGE_NAME}"      # ghcr.io requires lower case
+          docker tag "${IMAGE_NAME}:ci" "${REPO}:${VERSION}"
+          docker tag "${IMAGE_NAME}:ci" "${REPO}:latest"
+          docker push "${REPO}:${VERSION}"
+          docker push "${REPO}:latest"
+
+  # ---------------------------------------------------------------------- pages
+  pages:
+    name: pages
+    needs: [lint, test, build]
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # Same group name as deploy.yml: Pages deployments are serialised, never run at the same time.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: put the version into the published copy only (Git keeps the placeholder)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          rm -rf _site && cp -r part2/site _site
+          sed -i "s/__VERSION__/${VERSION}/g" _site/index.html
+          grep -q "id=\"version\">${VERSION}<" _site/index.html   # fail if the placeholder was not replaced
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  # ------------------------------------------------------------------------ tag
+  tag:
+    name: tag
+    needs: [build, push, pages]
+    # Only for a push of a BRANCH (the default branch); never for a tag ref. Together with
+    # `tags-ignore` above this stops the loop whether the tag is pushed with GITHUB_TOKEN or a PAT.
+    if: >-
+      github.event_name == 'push'
+      && github.ref_type == 'branch'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # need the existing tags
+
+      - name: create the annotated tag (idempotent, never moved)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          EXISTING="$(git tag --points-at "$GITHUB_SHA" --list 'v*' | head -n1)"
+          if [ -n "$EXISTING" ]; then
+            echo "commit $GITHUB_SHA already has version tag $EXISTING -> nothing to do"
+            exit 0
+          fi
+          git tag -a "$VERSION" "$GITHUB_SHA" -m "Release $VERSION" -m "commit: $GITHUB_SHA"
+          git push origin "refs/tags/$VERSION"      # plain push, never --force
