@@ -1,0 +1,25 @@
+# Only app/ is COPYed by the Dockerfile; keep everything else out of the build context.
+.git
+.github
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.env
+.env.*
+tests
+tests_bonus
+site
+postman
+tools
+nginx
+prometheus
+experiments
+README.md
+compose*.yaml
+Dockerfile*
+*.md
+requirements-dev.txt
+requirements-bonus-dev.txt
+pytest.ini
+ruff.toml
